@@ -8,11 +8,17 @@ Follows clean modular architecture: presentation logic separated from data model
 
 import os
 import base64
+import math
+
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
+
 import streamlit as st
 import plotly.graph_objects as go
-from database import initialize_database
+
+from database import initialize_database, get_connection
+from location_tracker import get_current_location
+from gps_component import get_gps_component
 
 initialize_database()
 
@@ -572,21 +578,105 @@ div[data-testid="stButton"] > button[kind="primary"]:hover {
 }
 </style>
 """
-#Temporary Geolocation API Testing
-from location_tracker import get_current_location
 
-st.subheader("Location Test")
+# ==============================================================================
+# Location Tracking
+# ==============================================================================
 
-if st.button("Get My Location"):
-    st.session_state["request_location"] = True
+if "tracking_active" not in st.session_state:
+    st.session_state.tracking_active = False
 
-if st.session_state.get("request_location", False):
-    location = get_current_location()
+col1, col2 = st.columns(2)
 
-    if location:
-        st.write(location)
+with col1:
+    if st.button("Start Tracking", disabled=st.session_state.tracking_active):
+        st.session_state.tracking_active = True
+        st.rerun()
+
+with col2:
+    if st.button("Stop Tracking", disabled=not st.session_state.tracking_active):
+        st.session_state.tracking_active = False
+        st.rerun()
+
+
+
+# Browser-side GPS tracking
+gps_result = get_gps_component(
+    st.session_state.tracking_active
+)
+
+location = gps_result.location
+
+if st.session_state.tracking_active:
+
+    if location is None:
+        st.info("Waiting for GPS location...")
+
+    elif "error" in location:
+        st.warning(f"GPS error: {location['error']}")
+
     else:
-        st.info("Waiting for location data...")
+        latitude = location.get("latitude")
+        longitude = location.get("longitude")
+        accuracy = location.get("accuracy")
+        timestamp_ms = location.get("timestamp")
+
+        try:
+            valid = (
+                all(
+                    isinstance(v, (int, float))
+                    and math.isfinite(v)
+                    for v in [
+                        latitude, longitude, accuracy, timestamp_ms
+                    ]
+                )
+                and -90 <= latitude <= 90
+                and -180 <= longitude <= 180
+                and accuracy > 0
+            )
+        except (TypeError, ValueError):
+            valid = False
+
+        if not valid:
+            st.warning("Invalid GPS reading.")
+
+        else:
+            timestamp = datetime.fromtimestamp(
+                timestamp_ms / 1000,
+                tz=timezone.utc
+            ).isoformat()
+
+            conn = get_connection()
+
+            try:
+                existing = conn.execute(
+                    """
+                    SELECT 1 FROM location_records
+                    WHERE timestamp = ?
+                    """,
+                    (timestamp,)
+                ).fetchone()
+
+                if not existing:
+                    conn.execute(
+                        """
+                        INSERT INTO location_records
+                        (timestamp, latitude, longitude)
+                        VALUES (?, ?, ?)
+                        """,
+                        (timestamp, latitude, longitude)
+                    )
+                    conn.commit()
+                    st.success("New GPS reading saved!")
+
+                st.write(f"Latitude: {latitude}")
+                st.write(f"Longitude: {longitude}")
+                st.write(f"Accuracy: {accuracy:.1f} m")
+                st.write(f"Timestamp: {timestamp}")
+
+            finally:
+                conn.close()
+
 
 
 # ==============================================================================
