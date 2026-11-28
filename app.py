@@ -17,7 +17,6 @@ import streamlit as st
 import plotly.graph_objects as go
 
 from database import initialize_database, get_connection
-from location_tracker import get_current_location
 from gps_component import get_gps_component
 
 initialize_database()
