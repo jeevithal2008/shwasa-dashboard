@@ -4,3 +4,5 @@ __pycache__/
 shwasa.db
 .streamlit/secrets.toml
 archive/
+training_dataset/
+data/*.csv
