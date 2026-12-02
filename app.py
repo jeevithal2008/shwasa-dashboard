@@ -18,6 +18,7 @@ import plotly.graph_objects as go
 
 from database import initialize_database, get_connection
 from gps_component import get_gps_component
+from location_services import get_nearby_air_quality
 
 initialize_database()
 
@@ -756,11 +757,11 @@ def render_header():
 # ==============================================================================
 # UI Component: Today's Overview
 # ==============================================================================
-def render_overview_section():
+def render_overview_section(nearby_info: dict | None = None):
     """
     Renders the Today's Overview section with two distinct cards:
-    - Card 1: Nearby PM2.5 (empty numerical value, unit µg/m³)
-    - Card 2: Exposure So Far (empty numerical value, unit µg·h/m³)
+    - Card 1: Nearby PM2.5 (live nearest station with valid PM2.5, unit µg/m³)
+    - Card 2: Exposure So Far (placeholder/cumulative dose, unit µg·h/m³)
     """
     section_header_html = """
     <div class="section-heading-row">
@@ -769,12 +770,35 @@ def render_overview_section():
     </div>
     """
     render_html(section_header_html)
-    
-    col1, col2 = st.columns(2, gap="medium")
-    
+
     nearby_data = OVERVIEW_METRICS["nearby_pm25"]
     exposure_data = OVERVIEW_METRICS["exposure_so_far"]
-    
+
+    # Default card values from OVERVIEW_METRICS
+    pm25_display = nearby_data["display_placeholder"]
+    pm25_status = nearby_data["status"]
+    station_caption = "Sensor Station #1"
+
+    if nearby_info and nearby_info.get("status") == "ok":
+        st_info = nearby_info["station"]
+        pm25_display = f"{st_info['pm25']:.1f}"
+        pm25_status = "Live Reading"
+        short_name = st_info["station_name"].split(",")[0]
+        fallback_note = " (nearest active)" if st_info.get("fallback_used") else ""
+        station_caption = f"{short_name} • {st_info['distance_km']} km{fallback_note}"
+    elif nearby_info and nearby_info.get("status") == "no_gps":
+        pm25_status = "Awaiting GPS"
+        station_caption = "Enable GPS tracking"
+    elif nearby_info and nearby_info.get("status") == "no_pm25_data":
+        pm25_status = "No PM2.5 yet"
+        station_caption = "Run fetcher or wait for data"
+
+    if st.button("🔄 Refresh Air Quality", key="refresh_env_btn", type="secondary"):
+        st.session_state.force_env_refresh = True
+        st.rerun()
+
+    col1, col2 = st.columns(2, gap="medium")
+
     with col1:
         card1_html = f"""
         <div class="overview-card-box">
@@ -784,20 +808,20 @@ def render_overview_section():
                 <span class="overview-chip">{nearby_data['badge']}</span>
             </div>
             <div class="overview-val-slot">
-                <span class="overview-empty-dash">{nearby_data['display_placeholder']}</span>
+                <span class="overview-empty-dash">{pm25_display}</span>
                 <span class="overview-unit-label">{nearby_data['unit']}</span>
             </div>
             <div class="overview-footer-row">
                 <div>
                     <span class="status-dot-indicator"></span>
-                    <span>{nearby_data['status']}</span>
+                    <span>{pm25_status}</span>
                 </div>
-                <span>Sensor Station #1</span>
+                <span>{station_caption}</span>
             </div>
         </div>
         """
         render_html(card1_html)
-        
+
     with col2:
         card2_html = f"""
         <div class="overview-card-box">
@@ -1031,24 +1055,33 @@ def render_summary_action():
 def main():
     # Inject Custom CSS Styles
     st.html(CUSTOM_CSS)
-    
+
+    if "force_env_refresh" not in st.session_state:
+        st.session_state.force_env_refresh = False
+
+    # Fetch live Open-Meteo data (once per hour automatically, or on Refresh button)
+    nearby_info = get_nearby_air_quality(
+        force_refresh=st.session_state.force_env_refresh
+    )
+    st.session_state.force_env_refresh = False
+
     # 1. Header (Brand: SHWASA, Dynamic Greeting: Good Afternoon)
     render_header()
-    
+
     # 2. Today's Overview (Nearby PM2.5, Exposure So Far)
-    render_overview_section()
-    
+    render_overview_section(nearby_info)
+
     render_html("<div style='height: 18px;'></div>")
-    
+
     # 3. Two-Column Dashboard Core: Today's Activity & PM2.5 Forecast
     col_activity, col_forecast = st.columns([1, 1], gap="medium")
-    
+
     with col_activity:
         render_activity_section()
-        
+
     with col_forecast:
         render_forecast_section()
-        
+
     # 4. Action: Generate Today's Summary
     render_summary_action()
 
