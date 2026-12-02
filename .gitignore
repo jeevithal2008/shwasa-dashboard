@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 shwasa.db
 .streamlit/secrets.toml
+archive/
