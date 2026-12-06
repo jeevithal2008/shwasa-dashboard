@@ -1,0 +1,267 @@
+{
+  "model_version": "1.0.0",
+  "winner_model": "ExtraTreesRegressor",
+  "model_path": "models\\pm25_forecaster.joblib",
+  "model_size_mb": 17.4043,
+  "feature_columns": [
+    "cpcb_site_code",
+    "pm25",
+    "pm25_lag_1h",
+    "pm25_lag_2h",
+    "pm25_lag_3h",
+    "pm25_rolling_mean_3h",
+    "pm25_diff_1h",
+    "temperature",
+    "humidity",
+    "wind_speed",
+    "wind_direction",
+    "hour",
+    "day_of_week",
+    "month",
+    "hour_sin",
+    "hour_cos"
+  ],
+  "row_retention_audit": {
+    "initial_rows": 77949,
+    "dropped_missing_target": 6838,
+    "retained_total_rows": 71111,
+    "raw_missing_pct": {
+      "pm25": 8.74,
+      "temperature": 10.23,
+      "humidity": 9.04,
+      "wind_speed": 34.69,
+      "wind_direction": 18.29
+    },
+    "after_ffill_missing_pct": {
+      "pm25": 8.74,
+      "temperature": 9.69,
+      "humidity": 7.9,
+      "wind_speed": 34.07,
+      "wind_direction": 15.91
+    },
+    "train_rows": 48258,
+    "test_rows": 22853,
+    "train_min_ts": "2023-11-01 00:00:00",
+    "train_max_ts": "2025-02-28 21:00:00",
+    "test_min_ts": "2025-11-01 00:00:00",
+    "test_max_ts": "2026-02-28 21:00:00"
+  },
+  "missing_value_strategy": {
+    "weather": "Causal ffill(limit=2) within station+season; native NaN / median+indicator in Pipeline",
+    "lags": "Strictly 1h consecutive within station+season; native NaN / median+indicator in Pipeline",
+    "rolling": "3h causal mean (min_periods=1) over [pm25, lag_1h, lag_2h]"
+  },
+  "model_comparison": [
+    {
+      "model": "Persistence Baseline (t -> t+1)",
+      "test_rows": 22560,
+      "mae": 5.7597,
+      "rmse": 18.6446,
+      "r2": 0.5591
+    },
+    {
+      "model": "HistGradientBoostingRegressor",
+      "test_rows": 22853,
+      "mae": 6.208,
+      "rmse": 21.2182,
+      "r2": 0.4895
+    },
+    {
+      "model": "RandomForestRegressor",
+      "test_rows": 22853,
+      "mae": 6.2177,
+      "rmse": 20.2861,
+      "r2": 0.5334
+    },
+    {
+      "model": "ExtraTreesRegressor",
+      "test_rows": 22853,
+      "mae": 6.1353,
+      "rmse": 19.4179,
+      "r2": 0.5725
+    }
+  ],
+  "matched_baseline_comparison": {
+    "test_rows": 22560,
+    "persistence": {
+      "mae": 5.7597,
+      "rmse": 18.6446,
+      "r2": 0.5591
+    },
+    "winner": {
+      "mae": 5.6629,
+      "rmse": 16.7796,
+      "r2": 0.6429
+    }
+  },
+  "per_station_breakdown": [
+    {
+      "station_code": "BAPU",
+      "cpcb_site_code": "site_1553",
+      "test_rows": 1566,
+      "mae": 4.389,
+      "rmse": 6.0693,
+      "r2": 0.807
+    },
+    {
+      "station_code": "BTML",
+      "cpcb_site_code": "site_162",
+      "test_rows": 2712,
+      "mae": 3.7872,
+      "rmse": 6.3831,
+      "r2": 0.7929
+    },
+    {
+      "station_code": "HEBB",
+      "cpcb_site_code": "site_1554",
+      "test_rows": 2803,
+      "mae": 5.4216,
+      "rmse": 10.6074,
+      "r2": 0.8079
+    },
+    {
+      "station_code": "HOMB",
+      "cpcb_site_code": "site_1555",
+      "test_rows": 2825,
+      "mae": 2.6277,
+      "rmse": 3.7459,
+      "r2": 0.9239
+    },
+    {
+      "station_code": "JAYA",
+      "cpcb_site_code": "site_1556",
+      "test_rows": 2750,
+      "mae": 4.1802,
+      "rmse": 6.6947,
+      "r2": 0.8684
+    },
+    {
+      "station_code": "PEEN",
+      "cpcb_site_code": "site_163",
+      "test_rows": 2723,
+      "mae": 6.3151,
+      "rmse": 8.1011,
+      "r2": -0.0361
+    },
+    {
+      "station_code": "RVCE",
+      "cpcb_site_code": "site_5678",
+      "test_rows": 2421,
+      "mae": 17.4647,
+      "rmse": 53.1865,
+      "r2": 0.3265
+    },
+    {
+      "station_code": "SHIV",
+      "cpcb_site_code": "site_5686",
+      "test_rows": 2353,
+      "mae": 6.8195,
+      "rmse": 17.4111,
+      "r2": 0.6772
+    },
+    {
+      "station_code": "SILK",
+      "cpcb_site_code": "site_1558",
+      "test_rows": 2700,
+      "mae": 4.9726,
+      "rmse": 9.2259,
+      "r2": 0.7568
+    }
+  ],
+  "top_feature_importances": [
+    {
+      "feature": "pm25",
+      "importance_mean": 14.9742,
+      "importance_std": 0.0448
+    },
+    {
+      "feature": "pm25_rolling_mean_3h",
+      "importance_mean": 1.6178,
+      "importance_std": 0.0112
+    },
+    {
+      "feature": "pm25_lag_1h",
+      "importance_mean": 0.4315,
+      "importance_std": 0.0138
+    },
+    {
+      "feature": "pm25_diff_1h",
+      "importance_mean": 0.1539,
+      "importance_std": 0.0056
+    },
+    {
+      "feature": "pm25_lag_2h",
+      "importance_mean": 0.0884,
+      "importance_std": 0.0017
+    },
+    {
+      "feature": "hour_sin",
+      "importance_mean": 0.0803,
+      "importance_std": 0.0069
+    },
+    {
+      "feature": "pm25_lag_3h",
+      "importance_mean": 0.0758,
+      "importance_std": 0.0034
+    },
+    {
+      "feature": "hour_cos",
+      "importance_mean": 0.0659,
+      "importance_std": 0.0096
+    },
+    {
+      "feature": "wind_speed",
+      "importance_mean": 0.0185,
+      "importance_std": 0.0043
+    },
+    {
+      "feature": "wind_direction",
+      "importance_mean": 0.0091,
+      "importance_std": 0.0019
+    },
+    {
+      "feature": "humidity",
+      "importance_mean": 0.0079,
+      "importance_std": 0.0029
+    },
+    {
+      "feature": "temperature",
+      "importance_mean": 0.0078,
+      "importance_std": 0.0021
+    },
+    {
+      "feature": "cpcb_site_code",
+      "importance_mean": 0.0022,
+      "importance_std": 0.0091
+    },
+    {
+      "feature": "day_of_week",
+      "importance_mean": 0.0017,
+      "importance_std": 0.0026
+    },
+    {
+      "feature": "hour",
+      "importance_mean": -0.009,
+      "importance_std": 0.0011
+    },
+    {
+      "feature": "month",
+      "importance_mean": -0.0343,
+      "importance_std": 0.0059
+    }
+  ],
+  "smoke_tests": {
+    "full_input_output": {
+      "predicted_pm25": 47.9,
+      "forecast_timestamp": "2026-01-15 09:00:00",
+      "model_version": "1.0.0",
+      "status": "ok"
+    },
+    "partial_input_output": {
+      "predicted_pm25": 60.61,
+      "forecast_timestamp": "2026-01-15 22:00:00",
+      "model_version": "1.0.0",
+      "status": "ok"
+    }
+  }
+}
