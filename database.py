@@ -1,9 +1,10 @@
 
 import sqlite3
+import os
 from pathlib import Path
 
 # Keep the database in the same folder as this file
-DB_PATH = Path(__file__).parent / "shwasa.db"
+DB_PATH = Path(os.environ.get("SHWASA_DB_PATH", str(Path(__file__).parent / "shwasa.db")))
 DEFAULT_SQLITE_TIMEOUT_SECONDS = 15.0
 
 
@@ -11,6 +12,51 @@ def get_connection(timeout: float = DEFAULT_SQLITE_TIMEOUT_SECONDS):
     conn = sqlite3.connect(DB_PATH, timeout=timeout)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def ensure_location_records_schema(cursor):
+    """Create or non-destructively migrate GPS history columns during initialization."""
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS location_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            latitude REAL NOT NULL,
+            longitude REAL NOT NULL,
+            accuracy_m REAL
+        )
+    """)
+    columns = {row[1] for row in cursor.execute("PRAGMA table_info(location_records)").fetchall()}
+    if "accuracy_m" not in columns:
+        cursor.execute("ALTER TABLE location_records ADD COLUMN accuracy_m REAL")
+
+
+def insert_location_record_if_new(
+    conn, timestamp: str, latitude: float, longitude: float, accuracy_m: float | None = None
+) -> bool:
+    """Insert a GPS sample once, serializing the check/insert across connections."""
+    if accuracy_m is not None:
+        accuracy_m = float(accuracy_m)
+        if not 0 < accuracy_m < float("inf"):
+            raise ValueError("GPS accuracy must be finite and greater than zero.")
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    exists = conn.execute(
+        "SELECT 1 FROM location_records WHERE timestamp = ? LIMIT 1",
+        (timestamp,),
+    ).fetchone()
+    if exists:
+        if accuracy_m is not None:
+            conn.execute(
+                "UPDATE location_records SET accuracy_m = ? "
+                "WHERE timestamp = ? AND accuracy_m IS NULL",
+                (accuracy_m, timestamp),
+            )
+        return False
+    conn.execute(
+        "INSERT INTO location_records (timestamp, latitude, longitude, accuracy_m) VALUES (?, ?, ?, ?)",
+        (timestamp, latitude, longitude, accuracy_m),
+    )
+    return True
 
 
 def ensure_activity_blocks_schema(cursor):
@@ -63,14 +109,7 @@ def initialize_database():
         cursor = conn.cursor()
 
         # 1. Location records
-        cursor.execute("""
-        CREATE TABLE IF NOT EXISTS location_records (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL,
-            latitude REAL NOT NULL,
-            longitude REAL NOT NULL
-        )
-        """)
+        ensure_location_records_schema(cursor)
 
         # 2. Environmental readings
         cursor.execute("""
@@ -88,6 +127,10 @@ def initialize_database():
 
         # 3. Activity blocks
         ensure_activity_blocks_schema(cursor)
+
+        # 3a. Optional local Saved Places and opt-in classification preference
+        from saved_places_service import ensure_saved_places_schema
+        ensure_saved_places_schema(cursor)
 
         # 4. Stations
         cursor.execute("""

@@ -20,13 +20,15 @@ Conservative category policy:
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import sqlite3
+import time
 from typing import Any
 
 try:
-    from database import ensure_activity_blocks_schema, get_connection
+    from database import get_connection
 except ModuleNotFoundError:
     # pyrefly: ignore[missing-import]
-    from Database import ensure_activity_blocks_schema, get_connection
+    from Database import get_connection
 
 from exposure_service import (
     DEFAULT_MAX_FALLBACK_HOURS,
@@ -41,6 +43,9 @@ from exposure_service import (
 )
 
 DEFAULT_MAX_GPS_GAP_MINUTES = 15.0
+SQLITE_WRITE_RETRY_ATTEMPTS = 3
+SQLITE_WRITE_RETRY_BACKOFF_SECONDS = 0.025
+SQLITE_WRITE_LOCK_SLICE_MS = 250
 NEUTRAL_ACTIVITY_LABEL = "Location tracked"
 GAP_ACTIVITY_LABEL = "Untracked gap"
 
@@ -237,6 +242,27 @@ def _can_merge_tracked_periods(prev_entry: dict[str, Any], next_entry: dict[str,
 def _strip_internal_fields(entry: dict[str, Any]) -> dict[str, Any]:
     """Remove private intermediate keys before returning timeline entries."""
     return {k: v for k, v in entry.items() if not k.startswith("_")}
+
+
+def _begin_write_transaction(conn) -> None:
+    """Acquire SQLite's writer slot, retrying only transient lock acquisition failures.
+
+    Callers must read data that could change concurrently only after this returns.
+    That makes retries safe: each attempt starts from fresh database state.
+    """
+    previous_timeout_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute(f"PRAGMA busy_timeout = {min(previous_timeout_ms, SQLITE_WRITE_LOCK_SLICE_MS)}")
+    try:
+        for attempt in range(SQLITE_WRITE_RETRY_ATTEMPTS):
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or attempt + 1 >= SQLITE_WRITE_RETRY_ATTEMPTS:
+                    raise
+                time.sleep(SQLITE_WRITE_RETRY_BACKOFF_SECONDS * (attempt + 1))
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {previous_timeout_ms}")
 
 
 def build_today_activity_timeline(
@@ -539,9 +565,9 @@ def sync_today_activity_blocks_to_db(
     if owns_conn:
         conn = get_connection()
 
+    transaction_started = False
     try:
-        ensure_activity_blocks_schema(conn.cursor())
-
+        # Build the expensive GPS/PM2.5 view before taking SQLite's writer lock.
         timeline_res = get_today_activity_timeline_from_db(
             conn=conn,
             target_date_ist=target_date_ist,
@@ -550,67 +576,72 @@ def sync_today_activity_blocks_to_db(
             max_gps_gap_minutes=max_gps_gap_minutes,
         )
 
-        existing_rows = conn.execute(
-            """
-            SELECT *
-            FROM activity_blocks
-            WHERE activity_date = ?
-               OR (activity_date IS NULL AND substr(start_time, 1, 10) = ?)
-            ORDER BY start_time ASC, id ASC
-            """,
-            (date_str, date_str),
-        ).fetchall()
+        def load_existing_rows():
+            return conn.execute(
+                """
+                SELECT *
+                FROM activity_blocks
+                WHERE activity_date = ?
+                   OR (activity_date IS NULL AND substr(start_time, 1, 10) = ?)
+                ORDER BY start_time ASC, id ASC
+                """,
+                (date_str, date_str),
+            ).fetchall()
 
-        manual_rows = [dict(r) for r in existing_rows if int(r["is_manual"] or 0) == 1]
-        auto_rows = [dict(r) for r in existing_rows if int(r["is_manual"] or 0) == 0]
+        def prepare_auto_blocks(rows):
+            manual_rows = [dict(r) for r in rows if int(r["is_manual"] or 0) == 1]
+            auto_rows = [dict(r) for r in rows if int(r["is_manual"] or 0) == 0]
 
-        manual_spans: list[tuple[datetime, datetime]] = []
-        for mr in manual_rows:
-            raw_spans = [
-                (mr.get("original_start_time"), mr.get("original_end_time")),
-                (mr["start_time"], mr["end_time"]),
-            ]
-            for span_start, span_end in raw_spans:
-                if not span_start or not span_end:
-                    continue
-                try:
-                    manual_spans.append(
-                        (_parse_ist_timestamp(span_start), _parse_ist_timestamp(span_end))
+            manual_spans: list[tuple[datetime, datetime]] = []
+            for mr in manual_rows:
+                raw_spans = [
+                    (mr.get("original_start_time"), mr.get("original_end_time")),
+                    (mr["start_time"], mr["end_time"]),
+                ]
+                for span_start, span_end in raw_spans:
+                    if not span_start or not span_end:
+                        continue
+                    try:
+                        manual_spans.append(
+                            (_parse_ist_timestamp(span_start), _parse_ist_timestamp(span_end))
+                        )
+                    except ValueError:
+                        continue
+
+            desired_auto: list[dict[str, Any]] = []
+            seen_keys: set[tuple[str, str, str]] = set()
+            for entry in timeline_res.get("timeline") or []:
+                for block in _subtract_manual_intervals(entry, manual_spans):
+                    dedup_key = (
+                        block["start_time_ist"],
+                        block["end_time_ist"],
+                        block["entry_type"],
                     )
-                except ValueError:
-                    continue
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                    desired_auto.append(
+                        {
+                            "start_time": block["start_time_ist"],
+                            "end_time": block["end_time_ist"],
+                            "block_type": block["entry_type"],
+                            "latitude": block["latitude"],
+                            "longitude": block["longitude"],
+                            "category": block["category"],
+                            "pm25": block["pm25"],
+                            "exposure_proxy": block["exposure_proxy"],
+                            "duration_minutes": block["duration_minutes"],
+                            "exposure_complete": block["exposure_complete"],
+                            "station_id": block["station_id"],
+                            "station_name": block["station_name"],
+                            "match_status": block["match_status"],
+                            "match_type": block["match_type"],
+                        }
+                    )
+            return manual_rows, auto_rows, desired_auto
 
-        desired_auto: list[dict[str, Any]] = []
-        seen_keys: set[tuple[str, str, str]] = set()
-        for entry in timeline_res.get("timeline") or []:
-            for block in _subtract_manual_intervals(entry, manual_spans):
-                dedup_key = (
-                    block["start_time_ist"],
-                    block["end_time_ist"],
-                    block["entry_type"],
-                )
-                if dedup_key in seen_keys:
-                    continue
-                seen_keys.add(dedup_key)
-                desired_auto.append(
-                    {
-                        "start_time": block["start_time_ist"],
-                        "end_time": block["end_time_ist"],
-                        "block_type": block["entry_type"],
-                        "latitude": block["latitude"],
-                        "longitude": block["longitude"],
-                        "category": block["category"],
-                        "pm25": block["pm25"],
-                        "exposure_proxy": block["exposure_proxy"],
-                        "duration_minutes": block["duration_minutes"],
-                        "exposure_complete": block["exposure_complete"],
-                        "station_id": block["station_id"],
-                        "station_name": block["station_name"],
-                        "match_status": block["match_status"],
-                        "match_type": block["match_type"],
-                    }
-                )
-
+        existing_rows = load_existing_rows()
+        manual_rows, auto_rows, desired_auto = prepare_auto_blocks(existing_rows)
         existing_sigs = [_row_signature(r) for r in auto_rows]
         desired_sigs = [_row_signature(r) for r in desired_auto]
 
@@ -624,12 +655,48 @@ def sync_today_activity_blocks_to_db(
                 "total_saved_count": len(existing_rows),
             }
 
-        now_str = datetime.now(IST).strftime(IST_FULL_FMT)
-        if auto_rows:
-            auto_ids = [(r["id"],) for r in auto_rows]
-            conn.executemany("DELETE FROM activity_blocks WHERE id = ?", auto_ids)
+        # Serialize only actual reconciliation writes, then re-check all rows so
+        # an edit or parallel sync completed during generation always wins.
+        _begin_write_transaction(conn)
+        transaction_started = True
+        existing_rows = load_existing_rows()
+        manual_rows, auto_rows, desired_auto = prepare_auto_blocks(existing_rows)
+        existing_sigs = [_row_signature(r) for r in auto_rows]
+        desired_sigs = [_row_signature(r) for r in desired_auto]
+        if existing_sigs == desired_sigs:
+            conn.commit()
+            transaction_started = False
+            return {
+                "status": timeline_res["status"],
+                "date_ist": date_str,
+                "inserted_count": 0,
+                "deleted_count": 0,
+                "preserved_manual_count": len(manual_rows),
+                "total_saved_count": len(existing_rows),
+            }
 
-        if desired_auto:
+        now_str = datetime.now(IST).strftime(IST_FULL_FMT)
+        existing_by_sig: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        for row in auto_rows:
+            existing_by_sig.setdefault(_row_signature(row), []).append(row)
+
+        rows_to_insert: list[dict[str, Any]] = []
+        for block in desired_auto:
+            signature = _row_signature(block)
+            matches = existing_by_sig.get(signature)
+            if matches:
+                matches.pop(0)
+            else:
+                rows_to_insert.append(block)
+
+        rows_to_delete = [row for matches in existing_by_sig.values() for row in matches]
+        if rows_to_delete:
+            conn.executemany(
+                "DELETE FROM activity_blocks WHERE id = ?",
+                [(row["id"],) for row in rows_to_delete],
+            )
+
+        if rows_to_insert:
             conn.executemany(
                 """
                 INSERT INTO activity_blocks (
@@ -659,19 +726,24 @@ def sync_today_activity_blocks_to_db(
                         date_str,
                         now_str,
                     )
-                    for b in desired_auto
+                    for b in rows_to_insert
                 ],
             )
 
         conn.commit()
+        transaction_started = False
         return {
             "status": timeline_res["status"],
             "date_ist": date_str,
-            "inserted_count": len(desired_auto),
-            "deleted_count": len(auto_rows),
+            "inserted_count": len(rows_to_insert),
+            "deleted_count": len(rows_to_delete),
             "preserved_manual_count": len(manual_rows),
             "total_saved_count": len(desired_auto) + len(manual_rows),
         }
+    except BaseException:
+        if transaction_started:
+            conn.rollback()
+        raise
     finally:
         if owns_conn:
             conn.close()
@@ -734,7 +806,6 @@ def get_saved_activity_blocks(
         conn = get_connection()
 
     try:
-        ensure_activity_blocks_schema(conn.cursor())
         rows = conn.execute(
             """
             SELECT *
@@ -1073,8 +1144,10 @@ def update_activity_block(
     if owns_conn:
         conn = get_connection()
 
+    transaction_started = False
     try:
-        ensure_activity_blocks_schema(conn.cursor())
+        _begin_write_transaction(conn)
+        transaction_started = True
 
         row = conn.execute(
             "SELECT * FROM activity_blocks WHERE id = ?",
@@ -1197,6 +1270,7 @@ def update_activity_block(
             ),
         )
         conn.commit()
+        transaction_started = False
 
         updated_row = conn.execute(
             "SELECT * FROM activity_blocks WHERE id = ?",
@@ -1204,6 +1278,8 @@ def update_activity_block(
         ).fetchone()
         return {"ok": True, "block": _format_saved_block(updated_row)}
     finally:
+        if transaction_started:
+            conn.rollback()
         if owns_conn:
             conn.close()
 

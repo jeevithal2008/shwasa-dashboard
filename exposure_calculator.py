@@ -36,8 +36,9 @@ Calculation rules & assumptions:
 from __future__ import annotations
 
 import math
-from datetime import datetime
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from exposure_service import (
     DEFAULT_MAX_FALLBACK_HOURS,
@@ -49,9 +50,31 @@ DEFAULT_MAX_GPS_GAP_MINUTES = 15.0
 
 __all__ = [
     "DEFAULT_MAX_GPS_GAP_MINUTES",
+    "get_ist_day_utc_bounds",
     "calculate_time_weighted_exposure",
     "compute_exposure_from_db",
+    "compute_daily_exposure_from_db",
 ]
+
+IST_ZONE = ZoneInfo("Asia/Kolkata")
+UTC = timezone.utc
+
+
+def get_ist_day_utc_bounds(target_date_ist: date) -> tuple[str, str]:
+    """Return inclusive UTC ISO bounds for one Asia/Kolkata calendar day."""
+    if isinstance(target_date_ist, datetime) or not isinstance(target_date_ist, date):
+        raise TypeError("target_date_ist must be a date")
+    start_ist = datetime.combine(target_date_ist, time.min, tzinfo=IST_ZONE)
+    next_start_ist = datetime.combine(
+        target_date_ist + timedelta(days=1), time.min, tzinfo=IST_ZONE
+    )
+    start_utc = start_ist.astimezone(UTC).isoformat(timespec="seconds")
+    # The existing SQL range is inclusive. Use the final UTC microsecond before
+    # next IST midnight so a record at next-day midnight cannot be included.
+    end_utc = (next_start_ist.astimezone(UTC) - timedelta(microseconds=1)).isoformat(
+        timespec="microseconds"
+    )
+    return start_utc, end_utc
 
 
 def _extract_record_datetime(record: dict[str, Any]) -> datetime | None:
@@ -303,6 +326,72 @@ def compute_exposure_from_db(
     )
     exposure_result["integration_status"] = integration_result["status"]
     return exposure_result
+
+
+def compute_daily_exposure_from_db(
+    target_date_ist: date,
+    conn=None,
+    max_fallback_hours: int = DEFAULT_MAX_FALLBACK_HOURS,
+    allow_nearby_station_fallback: bool = True,
+    max_gps_gap_minutes: float = DEFAULT_MAX_GPS_GAP_MINUTES,
+    include_fallback_readings: bool = False,
+) -> dict[str, Any]:
+    """Calculate existing exposure metrics using GPS rows from one IST day only."""
+    start_utc, end_utc = get_ist_day_utc_bounds(target_date_ist)
+    result = compute_exposure_from_db(
+        conn=conn,
+        start_time_utc=start_utc,
+        end_time_utc=end_utc,
+        max_fallback_hours=max_fallback_hours,
+        allow_nearby_station_fallback=allow_nearby_station_fallback,
+        max_gps_gap_minutes=max_gps_gap_minutes,
+        include_fallback_readings=include_fallback_readings,
+    )
+
+    valid_hours = float(result.get("total_valid_duration_hours") or 0.0)
+    excluded_count = int(result.get("excluded_interval_count") or 0)
+    record_count = int(result.get("total_records") or 0)
+    if record_count == 0:
+        coverage_status = "unavailable"
+        coverage_note = "No GPS records were available for this IST day."
+    elif result.get("status") != "ok":
+        coverage_status = "insufficient"
+        coverage_note = (
+            "GPS records exist, but no valid exposure interval could be calculated. "
+            "Missing readings and untracked periods are not counted as zero exposure."
+        )
+    elif valid_hours >= 24.0 and excluded_count == 0:
+        coverage_status = "full_day"
+        coverage_note = "Valid exposure intervals cover the full 24-hour IST day."
+    else:
+        coverage_status = "partial"
+        coverage_note = (
+            f"Valid exposure intervals cover {valid_hours:.2f} of 24 hours. "
+            "Unobserved or excluded periods are not assumed to have zero exposure."
+        )
+
+    exclusion_details = []
+    for key, label in (
+        ("missing_reading_interval_count", "missing PM2.5 readings"),
+        ("gap_excluded_interval_count", "long GPS gaps"),
+        ("excluded_fallback_interval_count", "fallback matches excluded by the calculation"),
+        ("invalid_timestamp_count", "invalid GPS timestamps"),
+    ):
+        count = int(result.get(key) or 0)
+        if count:
+            exclusion_details.append(f"{count} {label}")
+    if exclusion_details:
+        coverage_note += " Excluded data: " + "; ".join(exclusion_details) + "."
+
+    result.update(
+        {
+            "date_ist": target_date_ist.isoformat(),
+            "coverage_status": coverage_status,
+            "coverage_note": coverage_note,
+            "is_partial": coverage_status != "full_day",
+        }
+    )
+    return result
 
 
 if __name__ == "__main__":

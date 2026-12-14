@@ -21,6 +21,7 @@ from activity_service import (
     get_today_activity_timeline_from_db,
     get_saved_activity_blocks,
     sync_today_activity_blocks_to_db,
+    sync_and_get_today_activity_blocks,
     update_activity_block,
 )
 
@@ -68,6 +69,8 @@ def create_activity_db() -> sqlite3.Connection:
         "INSERT INTO environmental_readings (timestamp, station_id, pm25) VALUES (?, ?, ?)",
         ("2026-12-08 21:00:00", "RVCE", 30.0),
     )
+    from database import ensure_activity_blocks_schema
+    ensure_activity_blocks_schema(conn.cursor())
     conn.executemany(
         "INSERT INTO location_records (timestamp, latitude, longitude) VALUES (?, ?, ?)",
         [
@@ -328,6 +331,65 @@ class TestActivityBlockPersistenceAndCorrections(unittest.TestCase):
             conn=self.conn, target_date_ist=TEST_DATE
         )
 
+    def test_sync_and_get_returns_persisted_blocks_after_first_sync(self):
+        result = sync_and_get_today_activity_blocks(
+            conn=self.conn, target_date_ist=TEST_DATE
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["sync_info"]["inserted_count"], 1)
+        self.assertEqual(len(result["timeline"]), 1)
+        self.assertIsNotNone(result["timeline"][0]["id"])
+
+    def test_sync_and_get_does_not_write_or_replace_unchanged_blocks(self):
+        first = sync_and_get_today_activity_blocks(
+            conn=self.conn, target_date_ist=TEST_DATE
+        )
+        block_id = first["timeline"][0]["id"]
+        second = sync_and_get_today_activity_blocks(
+            conn=self.conn, target_date_ist=TEST_DATE
+        )
+        self.assertEqual(second["sync_info"]["inserted_count"], 0)
+        self.assertEqual(second["timeline"][0]["id"], block_id)
+
+    def test_sync_and_get_rolls_back_failed_persistence(self):
+        self.conn.execute(
+            """CREATE TRIGGER reject_activity_insert BEFORE INSERT ON activity_blocks
+               BEGIN SELECT RAISE(ABORT, 'synthetic persistence failure'); END"""
+        )
+        self.conn.commit()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "synthetic persistence failure"):
+            sync_and_get_today_activity_blocks(conn=self.conn, target_date_ist=TEST_DATE)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM activity_blocks").fetchone()[0], 0
+        )
+        self.assertFalse(self.conn.in_transaction)
+
+    def test_owned_connection_is_closed_after_sync_and_get_failure(self):
+        import activity_service
+
+        class TrackedConnection:
+            def __init__(self, connection):
+                self.connection = connection
+                self.closed = False
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def close(self):
+                self.closed = True
+                self.connection.close()
+
+        tracked = TrackedConnection(create_activity_db())
+        tracked.execute(
+            """CREATE TRIGGER reject_activity_insert BEFORE INSERT ON activity_blocks
+               BEGIN SELECT RAISE(ABORT, 'synthetic persistence failure'); END"""
+        )
+        tracked.commit()
+        with unittest.mock.patch.object(activity_service, "get_connection", return_value=tracked):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "synthetic persistence failure"):
+                activity_service.sync_and_get_today_activity_blocks(target_date_ist=TEST_DATE)
+        self.assertTrue(tracked.closed)
+
     def test_original_range_migration_adds_nullable_columns_without_changing_rows(self):
         from database import ensure_activity_blocks_schema
 
@@ -403,13 +465,44 @@ class TestActivityBlockPersistenceAndCorrections(unittest.TestCase):
 
     def test_repeated_sync_does_not_duplicate_unchanged_blocks(self):
         first = self.sync()
+        statements = []
+        self.conn.set_trace_callback(statements.append)
         second = self.sync()
+        self.conn.set_trace_callback(None)
 
         count = self.conn.execute("SELECT COUNT(*) FROM activity_blocks").fetchone()[0]
         self.assertEqual(first["inserted_count"], 1)
         self.assertEqual(second["inserted_count"], 0)
         self.assertEqual(second["deleted_count"], 0)
         self.assertEqual(count, 1)
+        self.assertFalse(any("BEGIN IMMEDIATE" in statement.upper() for statement in statements))
+        self.assertFalse(any(
+            statement.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+            for statement in statements
+        ))
+
+    def test_changed_sync_preserves_ids_for_unchanged_generated_blocks(self):
+        self.add_unrelated_gps_period()
+        self.sync()
+        stable = self.conn.execute(
+            "SELECT id FROM activity_blocks WHERE start_time = '2026-12-08 19:00:00'"
+        ).fetchone()[0]
+        self.conn.executemany(
+            "INSERT INTO location_records (timestamp, latitude, longitude) VALUES (?, ?, ?)",
+            [
+                ("2026-12-08T15:40:00+00:00", 12.9235, 77.4918),
+                ("2026-12-08T15:45:00+00:00", 12.9235, 77.4918),
+            ],
+        )
+        self.conn.commit()
+
+        result = self.sync()
+        still_saved = self.conn.execute(
+            "SELECT id FROM activity_blocks WHERE start_time = '2026-12-08 19:00:00'"
+        ).fetchone()[0]
+        self.assertEqual(still_saved, stable)
+        self.assertEqual(result["inserted_count"], 1)
+        self.assertEqual(result["deleted_count"], 1)
 
     def test_saved_blocks_are_retrieved_in_time_order(self):
         self.sync()

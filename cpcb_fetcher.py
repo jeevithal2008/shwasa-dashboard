@@ -9,6 +9,7 @@ SHWASA - Live Environmental Data Fetcher (100% Open-Meteo)
 """
 
 from datetime import datetime, timedelta, timezone
+import logging
 import requests
 
 try:
@@ -16,6 +17,8 @@ try:
 except ModuleNotFoundError:
     # pyrefly: ignore[missing-import]
     from Database import get_connection, initialize_database
+
+logger = logging.getLogger(__name__)
 
 # Free Open-Meteo Endpoints (no API keys, no tokens)
 OPEN_METEO_AQ_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
@@ -92,6 +95,10 @@ def fetch_station_weather(latitude: float, longitude: float) -> dict:
 
 def store_environmental_reading(conn, station_id: str, reading: dict, weather: dict) -> bool:
     """Insert a complete reading (PM2.5 + weather) if not already saved for (station_id, timestamp)."""
+    # Serialize the idempotency check with the insert. Two fetchers may finish
+    # network work together and otherwise both observe that this row is absent.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -174,6 +181,11 @@ def fetch_and_store_all_stations() -> list[dict]:
             pending_readings.append((internal_id, reading, weather, len(summary) - 1))
 
         except Exception as err:
+            logger.warning(
+                "Station data retrieval failed (station=%s, error_type=%s).",
+                internal_id,
+                type(err).__name__,
+            )
             summary.append({
                 "station_id": internal_id,
                 "site_code": site_code,
@@ -196,6 +208,10 @@ def fetch_and_store_all_stations() -> list[dict]:
                 )
             conn.commit()
         except Exception as err:
+            logger.error(
+                "Environmental reading persistence failed (error_type=%s).",
+                type(err).__name__,
+            )
             try:
                 conn.rollback()
             except Exception:

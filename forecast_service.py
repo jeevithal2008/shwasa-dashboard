@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -9,6 +10,7 @@ from database import get_connection
 
 TIMESTAMP_FMT = "%Y-%m-%d %H:%M:%S"
 IST = timezone(timedelta(hours=5, minutes=30))
+logger = logging.getLogger(__name__)
 
 
 def _parse_timestamp(value: Any) -> datetime:
@@ -94,6 +96,7 @@ def get_next_hour_forecast(station_info: dict[str, Any] | None) -> dict[str, Any
     try:
         inputs = collect_forecast_inputs(station_info)
     except Exception as exc:
+        logger.warning("Forecast input collection failed (%s).", type(exc).__name__)
         return {
             "predicted_pm25": None,
             "forecast_timestamp": None,
@@ -104,6 +107,7 @@ def get_next_hour_forecast(station_info: dict[str, Any] | None) -> dict[str, Any
     try:
         return predict_next_hour(inputs)
     except Exception as exc:
+        logger.warning("Next-hour prediction failed (%s).", type(exc).__name__)
         return {
             "predicted_pm25": None,
             "forecast_timestamp": None,

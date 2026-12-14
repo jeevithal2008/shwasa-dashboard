@@ -9,24 +9,64 @@ Follows clean modular architecture: presentation logic separated from data model
 import os
 import base64
 import math
+import logging
+import sqlite3
 
 from pathlib import Path
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+
+def _configure_runtime_logging():
+    """Send application runtime messages to the Streamlit process console."""
+    configured_level = os.environ.get("SHWASA_LOG_LEVEL", "INFO").upper()
+    level = getattr(logging, configured_level, logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+
+_configure_runtime_logging()
+logger = logging.getLogger("shwasa.dashboard")
 
 import streamlit as st
+import plotly.graph_objects as go
 
-from database import initialize_database, get_connection
+from database import initialize_database, get_connection, insert_location_record_if_new
 from gps_component import get_gps_component
 from location_services import get_nearby_air_quality
-from exposure_calculator import compute_exposure_from_db
+from daily_summary import GAP_CATEGORY
+from dashboard_data import load_dashboard_day_data
+from health_guidance import (
+    CATEGORIES as HEALTH_CATEGORIES,
+    CPCB_LIVE_ADVISORY_SOURCE,
+    EDUCATIONAL_DISCLAIMER,
+    get_health_guidance,
+)
+from recommendation_engine import (
+    CAMS_SOURCE,
+    DISCLAIMER as EXPOSURE_GUIDANCE_DISCLAIMER,
+    NAAQS_SOURCE,
+    WHO_SOURCE,
+    build_exposure_aware_recommendations,
+    build_historical_exposure_trends,
+)
 from forecast_service import get_next_hour_forecast
 from activity_service import (
     ALLOWED_ALL_CATEGORIES,
-    sync_and_get_today_activity_blocks,
     update_activity_block,
 )
+from saved_places_ui import render_saved_places_settings
 
-initialize_database()
+@st.cache_resource
+def _initialize_dashboard_database_once():
+    """Initialize schema and seed stations once per Streamlit process cache."""
+    initialize_database()
+    return True
+
+
+_initialize_dashboard_database_once()
 
 # Import remaining static overview structures.
 from data import OVERVIEW_METRICS
@@ -761,33 +801,28 @@ if st.session_state.tracking_active:
             conn = get_connection()
 
             try:
-                existing = conn.execute(
-                    """
-                    SELECT 1 FROM location_records
-                    WHERE timestamp = ?
-                    """,
-                    (timestamp,)
-                ).fetchone()
-
-                if not existing:
-                    conn.execute(
-                        """
-                        INSERT INTO location_records
-                        (timestamp, latitude, longitude)
-                        VALUES (?, ?, ?)
-                        """,
-                        (timestamp, latitude, longitude)
-                    )
+                inserted = insert_location_record_if_new(
+                    conn, timestamp, latitude, longitude, accuracy_m=accuracy
+                )
+                if inserted:
                     conn.commit()
                     st.success("New GPS reading saved!")
+                else:
+                    conn.rollback()
 
                 st.write(f"Latitude: {latitude}")
                 st.write(f"Longitude: {longitude}")
                 st.write(f"Accuracy: {accuracy:.1f} m")
                 st.write(f"Timestamp: {timestamp}")
 
+            except sqlite3.OperationalError as exc:
+                logger.exception("GPS reading could not be saved to SQLite.")
+                st.warning(f"GPS reading could not be saved: {exc}")
+
             finally:
                 conn.close()
+
+render_saved_places_settings()
 
 
 
@@ -931,6 +966,7 @@ def render_overview_section(
 
     if exposure_info:
         exp_status = exposure_info.get("status")
+        coverage_status = exposure_info.get("coverage_status")
         valid_intervals = int(exposure_info.get("valid_interval_count") or 0)
         excluded_intervals = int(exposure_info.get("excluded_interval_count") or 0)
         dur_minutes = float(exposure_info.get("total_valid_duration_minutes") or 0.0)
@@ -945,7 +981,17 @@ def render_overview_section(
             exp_proxy_display = f"{proxy_val:.2f}"
             exp_status_dot_class = "status-dot-indicator status-dot-live"
 
-            if dur_minutes < 360.0:
+            if coverage_status == "partial":
+                exp_chip = "Partial Estimate"
+                exp_status_text = "Partial Daily Estimate"
+                exp_footer_note = exposure_info.get("coverage_note") or (
+                    f"{valid_intervals} valid; {excluded_intervals} excluded interval(s)"
+                )
+            elif coverage_status == "full_day":
+                exp_chip = "Full-Day Estimate"
+                exp_status_text = "Full-Day Coverage"
+                exp_footer_note = exposure_info.get("coverage_note") or "24h valid coverage"
+            elif dur_minutes < 360.0:
                 exp_chip = "Partial Window"
                 exp_status_text = "Short Tracked Period"
                 exp_footer_note = "Tracked window only (not full-day)"
@@ -958,7 +1004,7 @@ def render_overview_section(
                 )
         elif exp_status == "no_valid_intervals":
             exp_status_text = "No Valid Exposure Result"
-            exp_footer_note = (
+            exp_footer_note = exposure_info.get("coverage_note") or (
                 f"{excluded_intervals} interval(s) excluded (gaps/missing PM2.5)"
                 if excluded_intervals
                 else "No valid consecutive GPS intervals"
@@ -1017,7 +1063,7 @@ def render_overview_section(
                 <span class="overview-unit-label">µg/m³</span>
             </div>
             <div class="overview-submetrics-row">
-                <span>Proxy: <b>{exp_proxy_display} µg·h/m³</b></span>
+                <span>Estimated proxy: <b>{exp_proxy_display} µg·h/m³</b></span>
                 <span>Duration: <b>{exp_duration_display}</b></span>
                 <span>Valid Intervals: <b>{exp_intervals_display}</b></span>
             </div>
@@ -1141,19 +1187,24 @@ def render_activity_section(activity_info: dict | None = None):
                 btn_col1, btn_col2 = st.columns(2)
                 with btn_col1:
                     if st.button("Save Correction", key="save_timeline_edit_btn", type="secondary"):
-                        res = update_activity_block(
-                            block_id=selected_id,
-                            category=new_category,
-                            start_time_str=new_start,
-                            end_time_str=new_end,
-                        )
-                        if res.get("ok"):
+                        try:
+                            res = update_activity_block(
+                                block_id=selected_id,
+                                category=new_category,
+                                start_time_str=new_start,
+                                end_time_str=new_end,
+                            )
+                        except sqlite3.OperationalError as exc:
+                            logger.exception("Manual activity correction could not be saved.")
+                            st.error(f"Could not save the correction: {exc}")
+                            res = None
+                        if res and res.get("ok"):
                             st.session_state.activity_edit_success = (
                                 f"Updated block #{selected_id} ({new_category})."
                             )
                             st.session_state.edit_timeline_open = False
                             st.rerun()
-                        else:
+                        elif res:
                             st.error(res.get("error") or "Failed to update block.")
                 with btn_col2:
                     if st.button("Cancel", key="cancel_timeline_edit_btn", type="secondary"):
@@ -1313,30 +1364,368 @@ def render_forecast_section(forecast: dict):
     
 
 # ==============================================================================
-# UI Component: Generate Today's Summary Action
+# UI Component: Daily Summary
 # ==============================================================================
-def render_summary_action():
-    """
-    Renders the prominent 'Generate Today's Summary' button at the bottom.
-    Visible but non-functional for this prototype phase.
-    """
-    _, center_col, _ = st.columns([1, 2, 1])
-    with center_col:
-        st.button(
-            "📊 Generate Today's Summary",
-            key="generate_summary_btn",
-            type="primary",
-            width="stretch",
-            help="Summary generation will connect to the exposure calculation module.",
+def render_daily_summary_section(summary: dict):
+    """Render saved daily summary values and activity visualizations."""
+    st.markdown("## Daily Summary")
+    st.caption(f"For {summary.get('date_ist', 'selected day')} (Asia/Kolkata)")
+
+    durations = summary.get("activity_time_by_category_minutes") or {}
+    tracked_minutes = float(summary.get("total_tracked_duration_minutes") or 0.0)
+    exposure = summary.get("exposure") or {}
+    proxy = exposure.get("estimated_proxy")
+    has_data = summary.get("status") != "no_data"
+    activity_coverage = summary.get("coverage_status")
+    exposure_coverage = exposure.get("coverage_status")
+    if not has_data or (
+        activity_coverage == "unavailable" and exposure_coverage == "unavailable"
+    ):
+        coverage_label = "Unavailable"
+    elif activity_coverage == "full_day" and exposure_coverage == "full_day":
+        coverage_label = "Full day"
+    else:
+        coverage_label = "Partial"
+
+    cards = st.columns(3)
+    with cards[0]:
+        with st.container(border=True):
+            tracked_value = _format_duration_display(tracked_minutes) if has_data else "Unavailable"
+            st.metric("Total tracked duration", tracked_value)
+    with cards[1]:
+        with st.container(border=True):
+            proxy_value = (
+                f"{float(proxy):.4f} {exposure.get('unit', 'µg·h/m³')}"
+                if proxy is not None else "Unavailable"
+            )
+            st.metric("Estimated PM2.5 exposure proxy", proxy_value)
+    with cards[2]:
+        with st.container(border=True):
+            st.metric("Data coverage", coverage_label)
+            if has_data:
+                st.caption(
+                    f"GPS tracked {summary.get('tracked_coverage_percent', 0.0):.1f}% "
+                    "of the IST day; PM2.5 coverage can be lower."
+                )
+
+    if not has_data:
+        st.info(summary.get("coverage_note") or "No saved data is available for this day.")
+    elif summary.get("coverage_status") != "full_day":
+        st.info(summary.get("coverage_note") or "Daily data coverage is partial.")
+
+    st.markdown("### Tracked time by activity category")
+    tracked_categories = {
+        category: minutes
+        for category, minutes in durations.items()
+        if category != GAP_CATEGORY and minutes > 0
+    }
+    if tracked_categories:
+        palette = ["#0D9488", "#0F766E", "#14B8A6", "#1F724B", "#64748B", "#A7F3D0"]
+        labels = list(tracked_categories)
+        values = list(tracked_categories.values())
+        donut = go.Figure(data=[go.Pie(
+            labels=labels,
+            values=values,
+            hole=0.66,
+            sort=False,
+            texttemplate="%{label}<br>%{value:.1f} min<br>%{percent}",
+            marker={"colors": [palette[index % len(palette)] for index in range(len(labels))]},
+            hovertemplate="%{label}<br>%{value:.1f} min (%{percent})<extra></extra>",
+        )])
+        donut.update_layout(
+            height=300,
+            margin={"l": 10, "r": 10, "t": 12, "b": 12},
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font={"color": "#334155", "family": "Plus Jakarta Sans"},
+            showlegend=True,
+            legend={"orientation": "h", "y": -0.08},
         )
-    
+        st.plotly_chart(donut, width="stretch", config={"displayModeBar": False})
+    else:
+        st.info("No recorded tracked-category durations are available to chart.")
+
+    with st.container(border=True):
+        st.markdown("### Key Daily Observations")
+        observations = summary.get("observations") or []
+        if observations:
+            for observation in observations:
+                st.markdown(f"• {observation}")
+        else:
+            st.info("No observations can be derived from the saved data.")
+
     render_html("""
         <div class="prototype-credits">
             SHWASA v0.1 Prototype • Environmental Monitoring System • Frontend UI Stage
         </div>
     """)
 
-# ==============================================================================
+
+def render_health_guidance_section(
+    guidance: dict,
+    station: dict | None = None,
+    summary: dict | None = None,
+    forecast: dict | None = None,
+    recommendations: dict | None = None,
+    trends: dict | None = None,
+):
+    """Render current air quality, exposure insights, forecasts and context."""
+    summary = summary or {}
+    recommendations = recommendations or {}
+    trends = trends or {}
+    exposure = summary.get("exposure") or {}
+    category = guidance.get("category") if guidance.get("status") == "ok" else None
+    current = recommendations.get("current_reading") or {}
+
+    st.markdown("## Intelligent Exposure-Aware Health Guidance")
+    st.caption(
+        "Educational awareness based on Open-Meteo/CAMS modelled estimates, saved activity blocks, "
+        "and valid tracked exposure intervals."
+    )
+
+    st.markdown("### A. Current Air Quality")
+    current_columns = st.columns(3)
+    with current_columns[0]:
+        latest_text = (
+            f"{current['pm25']:.2f} µg/m³" if current.get("pm25") is not None else "Unavailable"
+        )
+        st.metric("Latest hourly PM2.5 estimate", latest_text)
+        st.caption(
+            f"{current.get('station_name') or 'Selected station'} · "
+            f"{current.get('timestamp_ist') or 'No fresh reading'} IST · Open-Meteo/CAMS modelled"
+        )
+    with current_columns[1]:
+        mean_text = (
+            f"{guidance['average_pm25']:.2f} µg/m³"
+            if guidance.get("status") == "ok" else "Unavailable"
+        )
+        st.metric("Rolling 24-hour PM2.5 mean", mean_text)
+        st.caption(
+            f"{guidance.get('valid_hour_count', 0)} valid distinct hourly readings in the 24-hour window · "
+            f"{guidance.get('period_start_ist') or ''} to {guidance.get('period_end_ist') or ''} IST"
+        )
+    with current_columns[2]:
+        st.metric(
+            "Estimated PM2.5-based category",
+            category.get("name") if category else "Unavailable",
+        )
+        st.caption("Not an official overall AQI. No category is inferred when data is insufficient.")
+
+    scale = go.Figure()
+    for item in HEALTH_CATEGORIES:
+        active = category is not None and item["name"] == category["name"]
+        scale.add_trace(go.Bar(
+            x=[1], y=[item["name"]], orientation="h", base=0,
+            marker={"color": item["color"], "line": {
+                "color": "#0F172A" if active else "#FFFFFF", "width": 4 if active else 1,
+            }},
+            text=[f"Current · {item['range']}" if active else item["range"]],
+            textposition="inside", insidetextanchor="middle",
+            hovertemplate=f"{item['name']} · {item['range']}<extra></extra>",
+            showlegend=False,
+        ))
+    scale.update_layout(
+        barmode="overlay", height=260,
+        margin={"l": 10, "r": 10, "t": 8, "b": 8},
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font={"color": "#334155", "family": "Plus Jakarta Sans"},
+        xaxis={"visible": False, "range": [0, 1]},
+        yaxis={"title": None, "categoryorder": "array",
+               "categoryarray": [item["name"] for item in reversed(HEALTH_CATEGORIES)]},
+        showlegend=False,
+    )
+    st.plotly_chart(scale, width="stretch", config={"displayModeBar": False})
+    if category is None:
+        st.info(
+            f"Estimated category unavailable. {guidance.get('reason') or 'Recent station data is insufficient.'} "
+            f"At least 16 distinct valid readings and a fresh latest reading are required."
+        )
+    else:
+        st.markdown(f"**General precaution:** {category['guidance']}")
+
+    st.markdown("### B. Personal Exposure Insights")
+    personal_columns = st.columns(4)
+    with personal_columns[0]:
+        proxy = exposure.get("estimated_proxy")
+        st.metric("Today's cumulative exposure proxy", f"{proxy:.4f} µg·h/m³" if proxy is not None else "Unavailable")
+    with personal_columns[1]:
+        mean_value = exposure.get("time_weighted_pm25")
+        st.metric("Tracked-time weighted mean", f"{mean_value:.2f} µg/m³" if mean_value is not None else "Unavailable")
+    with personal_columns[2]:
+        st.metric("Valid exposure duration", f"{float(exposure.get('valid_duration_hours') or 0):.2f} h")
+    with personal_columns[3]:
+        st.metric("Daily exposure coverage", str(exposure.get("coverage_status", "unavailable")).replace("_", " ").title())
+    st.caption(
+        f"Recorded tracked activity: {float(summary.get('total_tracked_duration_minutes') or 0):.0f} min · "
+        f"Valid exposure intervals: {exposure.get('valid_interval_count', 0)} · "
+        f"Excluded/incomplete intervals: {exposure.get('excluded_interval_count', 0)}. "
+        "Activity time and PM2.5-matched exposure time are different measures."
+    )
+    if exposure.get("coverage_note"):
+        st.info(exposure["coverage_note"])
+
+    contributions = summary.get("activity_exposure_proxy_by_category")
+    if contributions and sum(float(value) for value in contributions.values()) > 0:
+        names = list(contributions)
+        values = [float(contributions[name]) for name in names]
+        total = sum(values)
+        percentages = [value / total * 100 if total > 0 else 0 for value in values]
+        contribution_chart = go.Figure(data=[go.Bar(
+            x=names, y=values,
+            text=[f"{percent:.1f}%" for percent in percentages],
+            textposition="outside", marker_color="#0D9488",
+            customdata=percentages,
+            hovertemplate="%{x}<br>%{y:.4f} µg·h/m³ (%{customdata:.1f}%)<extra></extra>",
+        )])
+        contribution_chart.update_layout(
+            height=300, margin={"l": 44, "r": 12, "t": 18, "b": 60},
+            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            font={"color": "#334155", "family": "Plus Jakarta Sans"},
+            yaxis={"title": "Recorded exposure proxy (µg·h/m³)", "gridcolor": "#E2E8F0", "rangemode": "tozero"},
+            xaxis={"title": "Recorded activity category"}, showlegend=False,
+        )
+        st.markdown("#### Activity-wise recorded contribution")
+        st.plotly_chart(contribution_chart, width="stretch", config={"displayModeBar": False})
+    elif contributions:
+        st.info("Eligible recorded blocks have a zero cumulative proxy; contribution percentages cannot be divided from a zero total.")
+    else:
+        st.info(
+            summary.get("activity_exposure_chart_reason")
+            or "Activity-wise contribution is unavailable because complete, non-overlapping PM2.5 matches are not available."
+        )
+
+    def render_insight_group(title, entries):
+        st.markdown(f"#### {title}")
+        if not entries:
+            st.info("No supported observations are available.")
+        for entry in entries:
+            with st.container(border=True):
+                st.markdown(f"**{entry['title']}**")
+                st.write(entry["explanation"])
+                st.caption(f"Basis: {entry['supporting_input']}")
+                refs = entry.get("sources") or []
+                if refs:
+                    st.markdown("Sources: " + " · ".join(f"[Official reference]({url})" for url in refs))
+
+    st.markdown("### C. Personalized Precautionary Suggestions")
+    render_insight_group("Current air-quality precautions", recommendations.get("current_air_quality", []))
+    render_insight_group("Personal exposure observations", recommendations.get("personal_exposure", []))
+    render_insight_group("Plan ahead", recommendations.get("plan_ahead", []))
+
+    st.markdown("### D. Historical Exposure Trends")
+    if trends.get("status") != "ok":
+        st.info("Historical exposure trends are unavailable because no days have valid recorded exposure intervals.")
+    else:
+        week_tab, month_tab = st.tabs(["7 days", "30 days"])
+        for tab, key in ((week_tab, "seven_day"), (month_tab, "thirty_day")):
+            with tab:
+                trend_window = trends.get(key, {})
+                if not trend_window.get("available"):
+                    st.info(
+                        f"Not enough reliable days for this trend yet ({trend_window.get('valid_day_count', 0)} valid). "
+                        f"Current display requirement: {trends.get('minimum_point_rules', {}).get(key, 0)} valid days."
+                    )
+                    continue
+                rows = trend_window.get("rows", [])
+                dates = [row["date_ist"] for row in rows]
+                proxy_values = [row.get("exposure_proxy") for row in rows]
+                means = [row.get("weighted_mean_pm25") for row in rows]
+                coverage = [row.get("coverage_status", "unavailable") for row in rows]
+                valid_hours = [row.get("valid_duration_hours", 0) for row in rows]
+                left, right = st.columns(2)
+                with left:
+                    st.markdown("#### Daily cumulative proxy")
+                    proxy_chart = go.Figure(data=[go.Bar(
+                        x=dates, y=proxy_values,
+                        customdata=list(zip(coverage, valid_hours)),
+                        marker_color="#0D9488",
+                        hovertemplate="%{x}<br>%{y:.4f} µg·h/m³<br>Coverage: %{customdata[0]}<br>Valid duration: %{customdata[1]:.2f} h<extra></extra>",
+                    )])
+                    proxy_chart.update_layout(
+                        height=280, margin={"l": 42, "r": 8, "t": 8, "b": 45},
+                        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                        font={"color": "#334155", "family": "Plus Jakarta Sans"},
+                        yaxis={"title": "µg·h/m³", "gridcolor": "#E2E8F0", "rangemode": "tozero"},
+                        xaxis={"title": "IST date"}, showlegend=False,
+                    )
+                    st.plotly_chart(proxy_chart, width="stretch", config={"displayModeBar": False})
+                with right:
+                    st.markdown("#### Tracked-time weighted PM2.5")
+                    mean_chart = go.Figure(data=[go.Scatter(
+                        x=dates, y=means, mode="lines+markers",
+                        customdata=list(zip(coverage, valid_hours)),
+                        line={"color": "#1F724B", "width": 3},
+                        hovertemplate="%{x}<br>%{y:.2f} µg/m³<br>Coverage: %{customdata[0]}<br>Valid duration: %{customdata[1]:.2f} h<extra></extra>",
+                    )])
+                    mean_chart.update_layout(
+                        height=280, margin={"l": 42, "r": 8, "t": 8, "b": 45},
+                        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                        font={"color": "#334155", "family": "Plus Jakarta Sans"},
+                        yaxis={"title": "µg/m³", "gridcolor": "#E2E8F0"},
+                        xaxis={"title": "IST date"}, showlegend=False,
+                    )
+                    st.plotly_chart(mean_chart, width="stretch", config={"displayModeBar": False})
+        recurring = [item for item in trends.get("recurring_activity_categories", []) if item["days_recorded"] >= 2]
+        if recurring:
+            st.markdown("#### Repeated recorded activity contributors")
+            for item in recurring:
+                st.write(
+                    f"{item['category']}: eligible recorded contributions on {item['days_recorded']} days "
+                    f"(sum of recorded proxies {item['recorded_proxy_total']:.4f} µg·h/m³)."
+                )
+        st.caption(trends.get("note", "Historical totals depend on each day's coverage."))
+
+    render_insight_group("Data quality and limitations", recommendations.get("data_quality", []))
+
+    st.markdown("### E. Scientific Background and References")
+    with st.expander("Understanding PM2.5 and Health"):
+        st.markdown(
+            "PM2.5 is fine particulate matter with an aerodynamic diameter of 2.5 micrometres or smaller. "
+            "It can reach deep into the lungs; evidence links short-term and long-term air-pollution exposure "
+            "with respiratory and cardiovascular effects. Concentration and time both matter, while individual "
+            "susceptibility varies. Children, older adults, pregnant people, and people with existing heart or "
+            "lung conditions may be more vulnerable. Breathing rate and indoor or outdoor microenvironments vary. These population-level "
+            "findings do not predict an individual's outcome."
+        )
+        st.table([
+            {"Standard": "WHO 2021 health-based guideline", "24-hour PM2.5": "15 µg/m³", "Annual PM2.5": "5 µg/m³"},
+            {"Standard": "India NAAQS (2009 regulatory ambient standard)", "24-hour PM2.5": "60 µg/m³", "Annual PM2.5": "40 µg/m³"},
+        ])
+        st.caption(
+            "WHO's 24-hour guideline corresponds to the 99th percentile (about 3–4 exceedance days/year). "
+            "Indian NAAQS values are ambient monitoring standards with specified annual sampling/compliance rules. "
+            "Neither is a guaranteed safe limit or personal exposure allowance."
+        )
+        st.caption(
+            "The CPCB/IES table overlaps at exactly 250 µg/m³ (Very Poor through 250; Severe from 250+). "
+            "SHWASA preserves its existing convention by assigning exactly 250 to Very Poor and values above 250 to Severe; "
+            "decimal means are not rounded before classification."
+        )
+        st.markdown(
+            f"[WHO Global Air Quality Guidelines (2021)]({WHO_SOURCE}) · "
+            f"[Original Indian NAAQS notification (2009)]({NAAQS_SOURCE}) · "
+            "[CPCB AQI methodology](https://airquality.cpcb.gov.in/ccr_docs/About_AQI.pdf) · "
+            f"[Official local CPCB air-quality information]({CPCB_LIVE_ADVISORY_SOURCE}) · "
+            "[IES AQI explanation](https://ies.gov.in/arthapedia/concept/national-air-quality-index) · "
+            "[MoHFW/NCDC air-pollution advisory](https://ncdc.mohfw.gov.in/) · "
+            f"[Open-Meteo Air Quality API](https://open-meteo.com/en/docs/air-quality-api) · "
+            f"[CAMS global forecast dataset]({CAMS_SOURCE})"
+        )
+        st.markdown(
+            "The exposure proxy is E = Σ(Cᵢ × Δtᵢ), using PM2.5 in µg/m³ and valid time in hours, "
+            "so its unit is µg·h/m³. The weighted mean is E divided by valid exposure hours. "
+            "This is not inhaled particulate mass, a clinical score, or a daily allowance; SHWASA does not "
+            "measure breathing rate or microenvironment. Modelled nearby-station values can differ from personal exposure."
+        )
+        st.caption(
+            "The WHO and Indian 24-hour values can be multiplied by 24 for a classroom unit illustration "
+            "(360 and 1,440 µg·h/m³ respectively), but SHWASA does not use those products as warnings, limits, or risk thresholds."
+        )
+        st.caption(
+            "Forecast trend labels use an application-only tolerance of ±5 µg/m³ to call a one-hour change approximately stable. "
+            "This tolerance is not a health threshold, and the forecast is not a guarantee."
+        )
+    st.caption(EXPOSURE_GUIDANCE_DISCLAIMER)
 # Main Application Controller
 # ==============================================================================
 def main():
@@ -1354,17 +1743,12 @@ def main():
     selected_station = (nearby_info or {}).get("station")
     forecast_info = get_next_hour_forecast(selected_station)
 
-    # Compute time-weighted PM2.5 exposure safely from existing DB records
-    try:
-        exposure_info = compute_exposure_from_db()
-    except Exception as exc:
-        exposure_info = {"status": "error", "error": str(exc)}
-
-    # Sync and read today's persistent activity blocks from SQLite
-    try:
-        activity_info = sync_and_get_today_activity_blocks()
-    except Exception as exc:
-        activity_info = {"status": "error", "error": str(exc), "timeline": []}
+    # Bound exposure and saved activity blocks to the same Asia/Kolkata day.
+    today_ist = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    dashboard_day_data = load_dashboard_day_data(target_date_ist=today_ist)
+    exposure_info = dashboard_day_data["exposure_info"]
+    activity_info = dashboard_day_data["activity_info"]
+    summary_info = dashboard_day_data["summary_info"]
 
     # 1. Header (Brand: SHWASA, Dynamic Greeting: Good Afternoon)
     render_header()
@@ -1383,8 +1767,31 @@ def main():
     with col_forecast:
         render_forecast_section(forecast_info)
 
-    # 4. Action: Generate Today's Summary
-    render_summary_action()
+    # 4. Daily Summary from the same saved activity and day-bounded exposure data
+    render_daily_summary_section(summary_info)
+
+    # Uses the same selected station as the overview/forecast and stored readings.
+    guidance_info = get_health_guidance(selected_station)
+    try:
+        history_info = build_historical_exposure_trends(target_date_ist=today_ist)
+    except Exception:
+        logger.exception("Historical exposure summaries could not be loaded.")
+        history_info = {"status": "unavailable", "rows": []}
+    recommendations = build_exposure_aware_recommendations(
+        station_info=selected_station,
+        guidance=guidance_info,
+        daily_summary=summary_info,
+        forecast=forecast_info,
+        historical_trends=history_info,
+    )
+    render_health_guidance_section(
+        guidance_info,
+        station=selected_station,
+        summary=summary_info,
+        forecast=forecast_info,
+        recommendations=recommendations,
+        trends=history_info,
+    )
 
 if __name__ == "__main__":
     main()
